@@ -1,0 +1,148 @@
+# hosted·ai for Keel
+
+Sell GPU cloud teams on a [hosted·ai](https://hosted.ai) platform from Keel. A
+Keel port of the hosted·ai WHMCS module
+([hosted-ai/hostedai-whmcs](https://github.com/hosted-ai/hostedai-whmcs),
+release 3.0.1), under the same MIT licence.
+
+It comes in two parts, and you install both:
+
+- `extensions/hostedai` is the provisioning module. It creates a hosted·ai team
+  for each service, with the customer as its team administrator, and suspends,
+  unsuspends, deletes and re-plans it. Customers sign in to hosted·ai with
+  Keel's own control panel button, which asks hosted·ai for a one-time link.
+- `addons/hostedai` holds the plans, bills what each team uses, and shows the
+  team's resources, members and prepaid credit to the customer and to staff.
+
+## Requirements
+
+- Keel 1.7.3 or later.
+- A hosted·ai platform and an API key for it.
+- A Keel API key for the add-on (see Configure).
+
+## Install
+
+1. Copy `extensions/hostedai` into Keel's `extensions/` folder and
+   `addons/hostedai` into Keel's `addons/` folder.
+2. On **Add-ons**, switch on **hosted·ai billing**. This creates its tables.
+3. On **Infrastructure, Servers and connections**, add a server with the module
+   **hosted·ai**: the host name of your hosted·ai platform, its API key in the
+   token field, and optionally the address your customers sign in on.
+   Press **Test**: it reads your pricing policies.
+
+Keel loads an extension or add-on folder only when it carries Keel's
+signature, or on an installation with a developer licence.
+
+## Configure
+
+### The add-on's settings
+
+- **Keel API key**: create one on **Settings, API keys** with the scopes
+  `clients.view`, `credit.manage`, `invoices.view`, `invoices.issue`,
+  `services.edit` and `services.suspend`. The add-on charges, credits and
+  suspends only through Keel's REST API.
+- **Keel API address**: leave empty unless Keel is reached at another address
+  from the server itself. On an installation in Testing mode, add your own host
+  to the permitted hosts.
+- **Metered usage key**: the key of the metric that prices monthly usage (see
+  below). The default is `hostedai`.
+
+### Plans
+
+A plan is what a product provisions. Add plans on the add-on's screen: a name,
+a code, optionally the server it applies to, the five hosted·ai policies
+(pricing, resource, service, instance type, image), the team colour, the
+billing mode and, for prepaid, the minimum balance. The policy lists are read
+from hosted·ai; if it cannot be reached, enter the policy ids by hand.
+
+On the product, choose module **hosted·ai** and pick the plan as its package.
+Changing a service to a product with another plan assigns that plan's policies
+to the team.
+
+## Billing modes
+
+Each team is billed in the mode of its plan when it was created. Staff can
+switch one team between modes on its page in the add-on, which starts the new
+mode from the current hour or month.
+
+### Monthly
+
+On the first run of each month the add-on reads what the team cost last month
+in hosted·ai (compute per instance, the monthly fee, GPU pools and cards,
+shared storage and team-level use) and records the total as metered usage
+against the service, one unit per unit of hosted·ai's currency. Keel bills it
+on the service's next renewal invoice.
+
+Create the metric on **Infrastructure, Metered usage** with the key above and a
+price per unit in each currency you bill in: 1.00 passes the cost through, and
+any other price is your margin or your exchange rate. Overdue invoices are
+chased, suspended and terminated by Keel's own overdue steps on the product.
+
+### Prepaid
+
+Each hour the add-on reads what the team cost in the previous clock hour. If
+the customer's Keel credit covers it, it raises an invoice for the hour and
+pays it from credit. If it does not, nothing is invoiced and the service is
+suspended. It is also suspended when credit falls to the plan's minimum.
+
+Customers top up with Keel's **Add funds** on their billing page. A service the
+add-on suspended for its balance is brought back once credit is above the
+minimum: usually as soon as the payment is recorded, and otherwise within
+five minutes. A
+service suspended by staff or by an overdue invoice is never brought back by a
+top-up.
+
+Keel's own low-balance notices warn the customer before credit runs out: set
+a default threshold in Keel's collections settings, and customers can set
+their own on their billing page.
+
+hosted·ai must bill in the customer's currency. When it does not, the add-on
+charges nothing and shows the problem on the service.
+
+## What runs when
+
+The add-on's work runs in Keel's five-minute add-on schedule: hourly prepaid
+charges, the monthly usage, bringing back topped-up services, and removing
+hosted·ai teams that a refused order left behind. Each hour and each month is
+charged once, however often it runs.
+
+## When an email already has a hosted·ai account
+
+hosted·ai adds an existing user with the same email to a new team. So that
+nobody can order with somebody else's email and sign in as them, the module
+refuses the order and removes the new team unless the customer has proved the
+address is theirs: an earlier service bound them to the same hosted·ai user on
+that server, or their Keel login email is verified. A team that cannot be
+removed at once is retried on every run.
+
+## Differences from the WHMCS module
+
+- Monthly usage is recorded as Keel metered usage on the renewal invoice
+  rather than raised as a separate invoice on the first of the month. The
+  suspension and termination days come from the product's overdue steps.
+- Low-balance warnings are Keel's own notices.
+- There is no automatic top-up invoice and no initial wallet credit: Keel's
+  REST API cannot raise an Add funds invoice, and credit added through it is
+  recorded as money received. Customers add funds themselves, and staff can add
+  credit by hand.
+- Customers sign in with Keel's panel button. There is no separate login URL
+  per product; set the sign-in address on the server.
+
+## Upgrading
+
+Replace both folders with the new release and keep the add-on switched on.
+Switching the add-on on again creates any table a release adds; existing
+tables and data are kept.
+
+## Tests
+
+The tests run inside a Keel source tree with its Composer packages installed,
+against faked hosted·ai responses:
+
+```sh
+sh tests/run-in-keel.sh /path/to/keel
+```
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
