@@ -1,0 +1,262 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Keel\Addons\hostedai;
+
+use App\Domain\Addons\AddonContext;
+use App\Domain\Provisioning\ProvisionRunner;
+use Carbon\CarbonImmutable;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Throwable;
+
+final class Billing
+{
+    public const REASON = 'hosted·ai wallet balance too low';
+
+    private KeelApi $keel;
+
+    public function __construct(private readonly AddonContext $context, ?KeelApi $keel = null)
+    {
+        $this->keel = $keel ?? new KeelApi($context);
+    }
+
+    /** One pass of everything that runs on the schedule, stopping before the time limit. */
+    public function run(CarbonImmutable $now, float $deadline): void
+    {
+        if (! $this->keel->configured()) {
+            return;
+        }
+
+        $this->cleanUp($deadline);
+
+        $teams = DB::table(Tables::TEAMS)
+            ->where('tenant_id', $this->context->tenantId)
+            ->whereNull('terminated_at')
+            ->orderBy('updated_at')
+            ->get();
+
+        foreach ($teams as $team) {
+            if (microtime(true) > $deadline) {
+                return;
+            }
+
+            try {
+                $team->billing_mode === 'prepaid' ? $this->prepaid($team, $now) : $this->monthly($team, $now);
+            } catch (Throwable $e) {
+                $this->note($team, $e->getMessage());
+            }
+        }
+    }
+
+    public function prepaid(object $team, CarbonImmutable $now): void
+    {
+        $service = $this->context->service((int) $team->service_id);
+
+        if ($service === null || ! in_array($service['status'], ['active', 'suspended'], true)) {
+            return;
+        }
+
+        if ($team->suspended_reason !== null && $service['status'] === 'active') {
+            $this->update($team, ['suspended_reason' => null]);
+            $team->suspended_reason = null;
+        }
+
+        if ($team->suspended_reason === 'balance') {
+            $this->unsuspendIfFunded($team);
+
+            return;
+        }
+
+        $currency     = $this->keel->currency((int) $team->client_id);
+        $insufficient = false;
+        $hour         = $now->utc()->startOfHour()->subHour();
+        $hourKey      = $hour->format('Y-m-d H');
+
+        if ($service['status'] === 'active' && ($team->last_billed_hour === null || $team->last_billed_hour < $hourKey)) {
+            $module = $this->module((int) $team->server_id);
+            $costs  = $module?->costs((string) $team->team_id, $hour->format('Y-m-d\TH:i'), $hour->addSeconds(3540)->format('Y-m-d\TH:i'), 'hourly', $hour->format('Y-m-d H:00') . ' UTC');
+
+            if ($costs === null) {
+                $this->note($team, 'hosted·ai billing could not be read for ' . $hourKey . ' UTC.');
+
+                return;
+            }
+
+            if ($costs['currency'] !== '' && $currency !== '' && $costs['currency'] !== $currency) {
+                $this->note($team, 'hosted·ai bills in ' . $costs['currency'] . ' and the customer is billed in ' . $currency . '; nothing was charged.');
+
+                return;
+            }
+
+            $lines = self::lines($costs['lines']);
+            $total = array_sum(array_column($lines, 'unit_price_minor'));
+
+            $this->update($team, ['last_billed_hour' => $hourKey, 'last_error' => null]);
+
+            if ($total > 0) {
+                if ($this->keel->spendable((int) $team->client_id, $currency) < $total) {
+                    $insufficient = true;
+                } else {
+                    $invoice      = $this->keel->invoiceFromCredit((int) $team->client_id, $lines, 'hosted·ai usage for service ' . $team->service_id . ', ' . $hourKey . ':00 UTC');
+                    $insufficient = (int) ($invoice['outstanding']['minor'] ?? 0) > 0;
+                }
+            }
+        }
+
+        $balance = $this->keel->spendable((int) $team->client_id, $currency);
+        $this->update($team, ['balance_minor' => $balance, 'balance_currency' => $currency !== '' ? $currency : null]);
+
+        if ($team->suspended_reason !== null || ! ($insufficient || $balance <= $this->minimum($team))) {
+            return;
+        }
+
+        if ($service['status'] === 'suspended') {
+            $this->update($team, ['suspended_reason' => 'external']);
+
+            return;
+        }
+
+        $this->update($team, ['suspended_reason' => 'balance']);
+
+        if (! $this->keel->suspend((int) $team->service_id, self::REASON)) {
+            $this->update($team, ['suspended_reason' => null]);
+            $this->note($team, 'Keel did not suspend the service for a low balance; it is tried again on the next run.');
+        }
+    }
+
+    public function monthly(object $team, CarbonImmutable $now): void
+    {
+        $month = $now->utc()->startOfMonth()->subMonth();
+        $key   = $month->format('Y-m');
+
+        if ($team->last_billed_month !== null && $team->last_billed_month >= $key) {
+            return;
+        }
+
+        if (CarbonImmutable::parse((string) $team->created_at, 'UTC')->gte($month->addMonth())) {
+            $this->update($team, ['last_billed_month' => $key]);
+
+            return;
+        }
+
+        $costs = $this->module((int) $team->server_id)?->costs((string) $team->team_id, $month->format('Y-m-01\T00:00'), $month->endOfMonth()->format('Y-m-d\T23:59'), 'monthly', $month->format('F Y'));
+
+        if ($costs === null) {
+            $this->note($team, 'hosted·ai billing could not be read for ' . $key . '.');
+
+            return;
+        }
+
+        $total = array_sum(array_column($costs['lines'], 'amount'));
+
+        if ($total > 0) {
+            $this->keel->recordUsage(
+                (int) $team->service_id,
+                $this->metric(),
+                $total,
+                $month->format('Y-m-d'),
+                $month->endOfMonth()->format('Y-m-d'),
+                'hostedai-' . $team->team_id . '-' . $key,
+            );
+        }
+
+        $this->update($team, ['last_billed_month' => $key, 'last_error' => null]);
+    }
+
+    /** Brings back a team suspended for its balance once the customer's credit is above the plan's minimum. */
+    public function unsuspendIfFunded(object $team): bool
+    {
+        if ($team->suspended_reason !== 'balance') {
+            return false;
+        }
+
+        $currency = $this->keel->currency((int) $team->client_id);
+        $balance  = $this->keel->spendable((int) $team->client_id, $currency);
+        $this->update($team, ['balance_minor' => $balance, 'balance_currency' => $currency !== '' ? $currency : null]);
+
+        if ($balance <= $this->minimum($team)) {
+            return false;
+        }
+
+        if (! $this->keel->unsuspend((int) $team->service_id, 'hosted·ai wallet topped up')) {
+            $this->note($team, 'Keel did not unsuspend the service after a top-up; it is tried again on the next run.');
+
+            return false;
+        }
+
+        $this->update($team, ['suspended_reason' => null]);
+
+        return true;
+    }
+
+    public function cleanUp(float $deadline): void
+    {
+        $rows = DB::table(Tables::CLEANUP)->where('tenant_id', $this->context->tenantId)->orderBy('id')->limit(20)->get();
+
+        foreach ($rows as $row) {
+            if (microtime(true) > $deadline) {
+                return;
+            }
+
+            if ($this->module((int) $row->server_id)?->removeTeam((string) $row->team_id) === true) {
+                DB::table(Tables::CLEANUP)->where('id', $row->id)->delete();
+                continue;
+            }
+
+            DB::table(Tables::CLEANUP)->where('id', $row->id)->update(['attempts' => (int) $row->attempts + 1, 'updated_at' => now()]);
+        }
+    }
+
+    /** The hosted·ai module for one server, or null when the server no longer uses it. */
+    public function module(int $serverId): ?object
+    {
+        $module = ProvisionRunner::moduleForServerId($serverId);
+
+        return $module !== null && $module->key() === 'hostedai' && method_exists($module, 'costs') ? $module : null;
+    }
+
+    public function minimum(object $team): int
+    {
+        return (int) (DB::table(Tables::PLANS)->where('tenant_id', $this->context->tenantId)->where('code', $team->plan_code)->value('min_balance_minor') ?? 100);
+    }
+
+    /** Invoice lines in minor units; a line that rounds to nothing is left off. */
+    private static function lines(array $lines): array
+    {
+        $out = [];
+
+        foreach ($lines as $line) {
+            $minor = (int) round($line['amount'] * 100);
+
+            if ($minor > 0) {
+                $out[] = ['description' => $line['description'], 'unit_price_minor' => $minor, 'quantity' => 1];
+            }
+        }
+
+        return $out;
+    }
+
+    private function metric(): string
+    {
+        $metric = trim((string) $this->context->setting('usage_metric', 'hostedai'));
+
+        return $metric !== '' ? $metric : 'hostedai';
+    }
+
+    private function update(object $team, array $values): void
+    {
+        DB::table(Tables::TEAMS)->where('id', $team->id)->update($values + ['updated_at' => now()]);
+
+        foreach ($values as $column => $value) {
+            $team->{$column} = $value;
+        }
+    }
+
+    private function note(object $team, string $error): void
+    {
+        $this->update($team, ['last_error' => mb_substr($error, 0, 255)]);
+        Log::warning('hostedai: service ' . $team->service_id . ': ' . $error);
+    }
+}
