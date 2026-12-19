@@ -297,7 +297,7 @@ final class HostedAiModule implements ProvisioningModule, ListsItsPlans, SignsIn
                 foreach ($answer['body'] as $item) {
                     $item = is_array($item['policy'] ?? null) ? $item['policy'] : $item;
 
-                    if (is_array($item) && isset($item['id'])) {
+                    if (is_array($item) && isset($item['id']) && in_array($item['nature'] ?? 'general', ['general', ''], true)) {
                         $out[$kind][(string) $item['id']] = (string) ($item['name'] ?? $item['id']);
                     }
                 }
@@ -419,8 +419,20 @@ final class HostedAiModule implements ProvisioningModule, ListsItsPlans, SignsIn
                 $lines[] = ['Team resource usage, ' . $label, $cost];
             }
 
+            $currency = '';
+
+            foreach ([$body, $storage['body'] ?? null, $pools['body'] ?? null, $metrics['body'] ?? null] as $answer) {
+                if ($currency === '' && is_array($answer) && is_string($answer['currency_code'] ?? null)) {
+                    $currency = strtoupper(trim($answer['currency_code']));
+                }
+            }
+
+            if ($currency === '' && is_string($body['pricing_policy'] ?? null) && $body['pricing_policy'] !== '') {
+                $currency = $this->policyCurrency($api, $body['pricing_policy']);
+            }
+
             return [
-                'currency' => strtoupper((string) ($body['currency_code'] ?? '')),
+                'currency' => $currency,
                 'lines'    => array_map(static fn (array $line): array => ['description' => mb_substr($line[0], 0, 500), 'amount' => $line[1]], $lines),
             ];
         } catch (ConnectionException) {
@@ -451,13 +463,15 @@ final class HostedAiModule implements ProvisioningModule, ListsItsPlans, SignsIn
         $out = [];
 
         foreach ((array) ($instance['intervals'] ?? []) as $interval) {
-            foreach ((array) ($interval['Resources'] ?? []) as $key => $entry) {
+            $interval = array_change_key_case((array) $interval, CASE_LOWER);
+
+            foreach ((array) ($interval['resources'] ?? []) as $key => $entry) {
                 if ($key !== 'total_cost' && is_array($entry) && isset($entry['cost'])) {
                     $out[$key] = ($out[$key] ?? 0) + (float) $entry['cost'];
                 }
             }
 
-            foreach ((array) ($interval['Services'] ?? []) as $entry) {
+            foreach ((array) ($interval['services'] ?? []) as $entry) {
                 if (is_array($entry) && isset($entry['cost'])) {
                     $out['Service'] = ($out['Service'] ?? 0) + (float) $entry['cost'];
                 }
@@ -478,6 +492,21 @@ final class HostedAiModule implements ProvisioningModule, ListsItsPlans, SignsIn
         $first = is_array($intervals) && $intervals !== [] ? reset($intervals) : [];
 
         return is_array($first) ? $first : [];
+    }
+
+    private function policyCurrency(HostedAiApi $api, string $policyId): string
+    {
+        $answer = $api->get('pricing-policy');
+
+        foreach ($answer['status'] === 200 && is_array($answer['body']) ? $answer['body'] : [] as $item) {
+            $item = is_array($item['policy'] ?? null) ? $item['policy'] : $item;
+
+            if (is_array($item) && (string) ($item['id'] ?? '') === $policyId) {
+                return strtoupper(trim((string) ($item['currency_code'] ?? '')));
+            }
+        }
+
+        return '';
     }
 
     private function adminRole(HostedAiApi $api): string

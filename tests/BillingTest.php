@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Tests\HostedAi;
 
 use App\Domain\Addons\AddonHooks;
+use App\Domain\Billing\CreditLedger;
+use App\Support\Money;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
 use Keel\Addons\hostedai\Billing;
@@ -152,6 +154,29 @@ final class BillingTest extends HostedAiCase
         self::assertNull($this->team()->suspended_reason);
     }
 
+    public function test_a_top_up_credited_after_the_paid_hook_brings_the_service_back_when_the_request_ends(): void
+    {
+        $this->prepaid();
+        $this->credit(50);
+        $this->runBilling();
+        self::assertSame('suspended', $this->serviceStatus());
+
+        $invoiceId = (int) DB::table('invoices')->insertGetId([
+            'tenant_id' => $this->tenantId, 'client_id' => $this->clientId, 'document_type' => 'invoice', 'status' => 'paid',
+            'currency' => 'GBP', 'subtotal_minor' => 2000, 'tax_minor' => 0, 'total_minor' => 2000, 'paid_minor' => 2000,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+
+        AddonHooks::fire($this->tenantId, 'invoice.paid', ['invoice_id' => $invoiceId, 'amount_minor' => 2000, 'currency' => 'GBP', 'gateway' => 'banktransfer']);
+        (new CreditLedger())->add($this->tenantId, $this->clientId, Money::of(2000, 'GBP'), 'payment_on_account', 'Funds added', invoiceId: $invoiceId);
+        self::assertSame('suspended', $this->serviceStatus());
+
+        $this->app->terminate();
+
+        self::assertSame('active', $this->serviceStatus());
+        self::assertNull($this->team()->suspended_reason);
+    }
+
     public function test_a_top_up_that_leaves_credit_at_the_minimum_keeps_the_service_suspended(): void
     {
         $this->prepaid(500);
@@ -210,6 +235,33 @@ final class BillingTest extends HostedAiCase
         self::assertNull($this->team()->last_billed_hour);
     }
 
+    public function test_the_currency_is_taken_from_whichever_billing_answer_names_it(): void
+    {
+        $this->prepaid();
+        $this->credit(5000);
+        $this->bill(1.00, 0, 0, 0, '');
+        $this->answer('GET team-billing/shared-storage/*', ['currency_code' => 'USD', 'details' => []]);
+
+        $this->runBilling();
+
+        self::assertSame(0, DB::table('invoices')->where('client_id', $this->clientId)->count());
+        self::assertStringContainsString('USD', (string) $this->team()->last_error);
+    }
+
+    public function test_the_currency_comes_from_the_teams_pricing_policy_when_no_billing_answer_names_it(): void
+    {
+        $this->prepaid();
+        $this->credit(5000);
+        $this->bill(1.00, 0, 0, 0, '');
+        $this->answer('GET pricing-policy', [['policy' => ['id' => self::PRICING, 'name' => 'Standard GPU', 'nature' => 'general', 'currency_code' => 'USD']]]);
+        $this->hai['GET team-billing/group-by-workspace/*'][0]['pricing_policy'] = self::PRICING;
+
+        $this->runBilling();
+
+        self::assertSame(0, DB::table('invoices')->where('client_id', $this->clientId)->count());
+        self::assertStringContainsString('USD', (string) $this->team()->last_error);
+    }
+
     public function test_an_hour_hosted_ai_cannot_report_is_left_to_the_next_run(): void
     {
         $this->prepaid();
@@ -227,6 +279,43 @@ final class BillingTest extends HostedAiCase
 
         self::assertSame('2026-05-10 13', $this->team()->last_billed_hour);
         self::assertSame(1, DB::table('invoices')->where('client_id', $this->clientId)->count());
+    }
+
+    public function test_an_instance_reported_with_lowercase_sections_is_charged_in_full(): void
+    {
+        $this->prepaid();
+        $this->credit(200000);
+        $this->bill(0, 0, 0, 0);
+        $this->answer('GET team-billing/group-by-workspace/*', [
+            'currency_code' => 'GBP', 'monthly_cost' => 0,
+            'billing_by_workspace' => ['ws-1' => ['workspace_name' => 'Default workspace', 'instances' => ['i-1' => [
+                'instance_name' => 'Instance_1',
+                'intervals'     => [
+                    '2026-05-10T13:00' => [
+                        'resources' => [
+                            'CPU'               => ['cost' => '0.01', 'price' => '0.005'],
+                            'Ephemeral Storage' => ['cost' => '0.02', 'price' => '0.0002'],
+                            'GPU'               => ['cost' => '0', 'price' => '0'],
+                            'RAM'               => ['cost' => '0.018', 'price' => '0.002'],
+                            'TFlops'            => ['cost' => '1353.106318359375', 'price' => '0.01'],
+                            'total_cost'        => '1353.3145740505820607',
+                            'vRAM'              => ['cost' => '0.160242001953125', 'price' => '0.001'],
+                        ],
+                        'services' => ['Custom GPUaaS Instance (Service Monthly)' => ['price' => '0.01', 'cost' => '0.0000136892539357']],
+                    ],
+                    '2026-05-10T14:00' => ['resources' => ['CPU' => ['cost' => '0'], 'total_cost' => '0'], 'services' => []],
+                ],
+                'total_cost' => '1353.3145740505820607',
+            ]]]],
+        ]);
+
+        $this->runBilling();
+
+        $invoice = DB::table('invoices')->where('client_id', $this->clientId)->where('status', '!=', 'draft')->first();
+        self::assertNotNull($invoice);
+        self::assertSame(135331, (int) $invoice->subtotal_minor);
+        self::assertSame('paid', $invoice->status);
+        self::assertStringContainsString('TFlops 1353.1063', (string) DB::table('invoice_items')->where('invoice_id', $invoice->id)->value('description'));
     }
 
     public function test_an_hour_with_no_usage_raises_no_invoice(): void

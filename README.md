@@ -53,7 +53,9 @@ A plan is what a product provisions. Add plans on the add-on's screen: a name,
 a code, optionally the server it applies to, the five hosted·ai policies
 (pricing, resource, service, instance type, image), the team colour, the
 billing mode and, for prepaid, the minimum balance. The policy lists are read
-from hosted·ai; if it cannot be reached, enter the policy ids by hand.
+from hosted·ai; if it cannot be reached, enter the policy ids by hand. Plans
+use general policies only: hosted·ai gives every team its own bare metal
+policies, which a plan does not change.
 
 On the product, choose module **hosted·ai** and pick the plan as its package.
 Changing a service to a product with another plan assigns that plan's policies
@@ -70,8 +72,10 @@ mode from the current hour or month.
 On the first run of each month the add-on reads what the team cost last month
 in hosted·ai (compute per instance, the monthly fee, GPU pools and cards,
 shared storage and team-level use) and records the total as metered usage
-against the service, one unit per unit of hosted·ai's currency. Keel bills it
-on the service's next renewal invoice.
+against the service, one unit per unit of hosted·ai's currency. Keel bills
+metered usage on the last day of the month it is recorded in, on that day's
+invoice for the customer, so a month's usage is invoiced at the end of the
+following month.
 
 Create the metric on **Infrastructure, Metered usage** with the key above and a
 price per unit in each currency you bill in: 1.00 passes the cost through, and
@@ -117,8 +121,9 @@ removed at once is retried on every run.
 
 ## Differences from the WHMCS module
 
-- Monthly usage is recorded as Keel metered usage on the renewal invoice
-  rather than raised as a separate invoice on the first of the month. The
+- Monthly usage is recorded as Keel metered usage and invoiced by Keel at the
+  end of the following month, rather than raised as a separate invoice on the
+  first of the month. The
   suspension and termination days come from the product's overdue steps.
 - Low-balance warnings are Keel's own notices.
 - There is no automatic top-up invoice and no initial wallet credit: Keel's

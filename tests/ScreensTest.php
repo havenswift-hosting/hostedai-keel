@@ -151,6 +151,25 @@ final class ScreensTest extends HostedAiCase
         self::assertSame($this->serverId, (int) $plan->server_id);
     }
 
+    public function test_the_plan_form_offers_only_general_policies(): void
+    {
+        $this->answer('GET pricing-policy', [
+            ['policy' => ['id' => self::PRICING, 'name' => 'Standard GPU', 'nature' => 'general']],
+            ['policy' => ['id' => '66666666-6666-4666-8666-666666666666', 'name' => 'Bare metal pricing', 'nature' => 'baremetal']],
+        ]);
+        $this->answer('GET resource-policy', [
+            ['id' => self::RESOURCE, 'name' => 'Small', 'nature' => 'general'],
+            ['id' => '77777777-7777-4777-8777-777777777777', 'name' => 'Bare metal resources', 'nature' => 'baremetal'],
+        ]);
+
+        $this->asStaff()->get('/admin/addons/hostedai/page/plans/new')
+            ->assertOk()
+            ->assertSee('Standard GPU', false)
+            ->assertSee('Small', false)
+            ->assertDontSee('Bare metal pricing', false)
+            ->assertDontSee('Bare metal resources', false);
+    }
+
     public function test_a_plan_without_its_policies_or_with_a_taken_code_is_refused(): void
     {
         $this->asStaff()->post('/admin/addons/hostedai/page/plans/new', [

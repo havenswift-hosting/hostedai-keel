@@ -167,6 +167,20 @@ final class Addon implements KeelAddon, ListensToKeel, RunsOften, FillsSlots, Na
 
     private function afterPayment(int $invoiceId, AddonContext $context): void
     {
+        $this->unsuspendFunded($invoiceId, $context);
+
+        $done = false;
+        app()->terminating(function () use (&$done, $invoiceId, $context): void {
+            if (! $done) {
+                $done = true;
+                $this->unsuspendFunded($invoiceId, $context);
+            }
+        });
+    }
+
+    /** Brings back this invoice's customer's teams suspended for their balance, where credit now covers them. */
+    private function unsuspendFunded(int $invoiceId, AddonContext $context): void
+    {
         $billing = new Billing($context);
         $keel    = new KeelApi($context);
 
