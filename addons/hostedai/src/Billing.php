@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Keel\Addons\hostedai;
 
 use App\Domain\Addons\AddonContext;
+use App\Domain\Billing\Metering;
 use App\Domain\Provisioning\ProvisionRunner;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
@@ -90,15 +91,16 @@ final class Billing
                 return;
             }
 
-            $lines = self::lines($costs['lines']);
-            $total = array_sum(array_column($lines, 'unit_price_minor'));
+            [$lines, $carry] = self::carried($costs['lines'], (int) $team->carry_millionths);
+            $total           = array_sum(array_column($lines, 'unit_price_minor'));
 
-            $this->update($team, ['last_billed_hour' => $hourKey, 'last_error' => null]);
+            if ($total > 0 && $this->keel->spendable((int) $team->client_id, $currency) < $total) {
+                $this->update($team, ['last_billed_hour' => $hourKey, 'last_error' => null]);
+                $insufficient = true;
+            } else {
+                $this->update($team, ['last_billed_hour' => $hourKey, 'carry_millionths' => $carry, 'last_error' => null]);
 
-            if ($total > 0) {
-                if ($this->keel->spendable((int) $team->client_id, $currency) < $total) {
-                    $insufficient = true;
-                } else {
+                if ($total > 0) {
                     $invoice      = $this->keel->invoiceFromCredit((int) $team->client_id, $lines, 'hosted·ai usage for service ' . $team->service_id . ', ' . $hourKey . ':00 UTC');
                     $insufficient = (int) ($invoice['outstanding']['minor'] ?? 0) > 0;
                 }
@@ -149,20 +151,53 @@ final class Billing
             return;
         }
 
-        $total = array_sum(array_column($costs['lines'], 'amount'));
+        $lines = [];
 
-        if ($total > 0) {
-            $this->keel->recordUsage(
-                (int) $team->service_id,
-                $this->metric(),
-                $total,
-                $month->format('Y-m-d'),
-                $month->endOfMonth()->format('Y-m-d'),
-                'hostedai-' . $team->team_id . '-' . $key,
-            );
+        if (array_sum(array_column($costs['lines'], 'amount')) > 0) {
+            $price = $this->unitPrice($team, $this->keel->currency((int) $team->client_id));
+
+            if ($price === null) {
+                return;
+            }
+
+            $lines = self::lines($costs['lines'], $price);
         }
 
         $this->update($team, ['last_billed_month' => $key, 'last_error' => null]);
+
+        if ($lines === []) {
+            return;
+        }
+
+        try {
+            $this->keel->invoice((int) $team->client_id, $lines, 'hosted·ai usage for service ' . $team->service_id . ', ' . $month->format('F Y'));
+        } catch (Throwable $e) {
+            $this->note($team, 'The hosted·ai usage invoice for ' . $month->format('F Y') . ' was not raised: ' . $e->getMessage());
+        }
+    }
+
+    /** The metric's price in minor units for one unit of hosted·ai cost in this currency, or null with the reason noted. */
+    private function unitPrice(object $team, string $currency): ?float
+    {
+        $metric = DB::table('usage_metrics')->where('tenant_id', $this->context->tenantId)->where('key', $this->metric())->where('is_active', true)->first();
+
+        if ($metric === null) {
+            $this->note($team, 'There is no switched-on metered usage metric with the key ' . $this->metric() . '; the month is tried again on the next run.');
+
+            return null;
+        }
+
+        $price = strtoupper((string) $metric->currency) === $currency
+            ? $metric->unit_price_minor
+            : (Metering::pricesIn([(int) $metric->id], $currency)[(int) $metric->id] ?? null);
+
+        if ($price === null) {
+            $this->note($team, 'The metered usage metric ' . $this->metric() . ' has no price in ' . ($currency !== '' ? $currency : 'the customer\'s currency') . '; the month is tried again on the next run.');
+
+            return null;
+        }
+
+        return (float) $price;
     }
 
     /** Brings back a team suspended for its balance once the customer's credit is above the plan's minimum. */
@@ -222,13 +257,13 @@ final class Billing
         return (int) (DB::table(Tables::PLANS)->where('tenant_id', $this->context->tenantId)->where('code', $team->plan_code)->value('min_balance_minor') ?? 100);
     }
 
-    /** Invoice lines in minor units; a line that rounds to nothing is left off. */
-    private static function lines(array $lines): array
+    /** Invoice lines at this price in minor units per unit of cost; a line that rounds to nothing is left off. */
+    private static function lines(array $lines, float $price): array
     {
         $out = [];
 
         foreach ($lines as $line) {
-            $minor = (int) round($line['amount'] * 100);
+            $minor = (int) round($line['amount'] * $price);
 
             if ($minor > 0) {
                 $out[] = ['description' => $line['description'], 'unit_price_minor' => $minor, 'quantity' => 1];
@@ -236,6 +271,26 @@ final class Billing
         }
 
         return $out;
+    }
+
+    /** Invoice lines in whole minor units with the carried remainder added in, and the new remainder in millionths of a minor unit. */
+    private static function carried(array $lines, int $carry): array
+    {
+        $out     = [];
+        $running = $carry;
+        $charged = 0;
+
+        foreach ($lines as $line) {
+            $running += (int) round($line['amount'] * 100000000);
+            $minor    = intdiv($running, 1000000) - $charged;
+            $charged += $minor;
+
+            if ($minor > 0) {
+                $out[] = ['description' => $line['description'], 'unit_price_minor' => $minor, 'quantity' => 1];
+            }
+        }
+
+        return [$out, $running - $charged * 1000000];
     }
 
     private function metric(): string

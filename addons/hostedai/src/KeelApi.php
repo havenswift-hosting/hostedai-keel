@@ -43,15 +43,22 @@ final class KeelApi
         return 0;
     }
 
-    /** Issues an invoice and spends the customer's credit on it; returns the invoice as the API shows it. */
-    public function invoiceFromCredit(int $clientId, array $lines, string $notes): array
+    /** Issues an invoice and sends it to the customer; returns the invoice as the API shows it. */
+    public function invoice(int $clientId, array $lines, string $notes): array
     {
-        $answer  = $this->call('POST', 'invoices', ['client_id' => $clientId, 'notes' => $notes, 'lines' => $lines, 'send' => true]);
-        $invoice = (array) ($answer['invoice'] ?? $answer);
+        $answer = $this->call('POST', 'invoices', ['client_id' => $clientId, 'notes' => $notes, 'lines' => $lines, 'send' => true]);
 
         if (isset($answer['issue_error'])) {
             throw new RuntimeException('Keel did not issue the invoice: ' . $answer['issue_error']);
         }
+
+        return (array) ($answer['invoice'] ?? $answer);
+    }
+
+    /** Issues an invoice and spends the customer's credit on it; returns the invoice as the API shows it. */
+    public function invoiceFromCredit(int $clientId, array $lines, string $notes): array
+    {
+        $invoice = $this->invoice($clientId, $lines, $notes);
 
         if ((int) ($invoice['outstanding']['minor'] ?? 0) > 0) {
             $applied = $this->call('POST', 'invoices/' . (int) $invoice['id'] . '/apply-credit', [], [422]);
@@ -76,18 +83,6 @@ final class KeelApi
     public function unsuspend(int $serviceId, string $reason): bool
     {
         return (bool) ($this->call('POST', 'services/' . $serviceId . '/unsuspend', ['reason' => $reason, 'confirm' => true], [409, 422])['ok'] ?? false);
-    }
-
-    public function recordUsage(int $serviceId, string $metric, float $quantity, string $from, string $to, string $reference): void
-    {
-        $this->call('POST', 'usage', [
-            'service_id'   => $serviceId,
-            'metric'       => $metric,
-            'quantity'     => round($quantity, 4),
-            'period_start' => $from,
-            'period_end'   => $to,
-            'reference'    => $reference,
-        ]);
     }
 
     /** One call to Keel's REST API; statuses in $tolerated are answered rather than thrown. */

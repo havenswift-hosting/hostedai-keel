@@ -36,7 +36,7 @@ final class Addon implements KeelAddon, ListensToKeel, RunsOften, FillsSlots, Na
 
     public function version(): string
     {
-        return '1.0.0';
+        return '1.1.0';
     }
 
     public function author(): string

@@ -40,7 +40,7 @@ final class Screens
 
         $html = '<h4>hosted·ai</h4><table><tbody>'
             . $this->row('Team', (string) $team->team_id)
-            . $this->row('Billing', $team->billing_mode === 'prepaid' ? 'Prepaid from your account credit, charged hourly' : 'Monthly, on your renewal invoice');
+            . $this->row('Billing', $team->billing_mode === 'prepaid' ? 'Prepaid from your account credit, charged hourly' : 'Monthly, invoiced on the 1st for the month before');
 
         if ($team->billing_mode === 'prepaid') {
             $html .= $this->row('Account credit', $this->money($team->balance_minor, $team->balance_currency))
@@ -135,7 +135,7 @@ final class Screens
 
         $form = '<form method="post">' . csrf_field()
             . '<p><label>Billing mode <select name="billing_mode">'
-            . $this->option('monthly', 'Monthly, as metered usage on the renewal invoice', (string) $team->billing_mode)
+            . $this->option('monthly', 'Monthly, invoiced on the 1st for the month before', (string) $team->billing_mode)
             . $this->option('prepaid', 'Prepaid, charged hourly from credit', (string) $team->billing_mode)
             . '</select></label> <button type="submit">Save</button></p></form>';
 
@@ -240,7 +240,7 @@ final class Screens
         }
 
         $html .= '</select></label></p><p><label>Billing <select name="billing_mode">'
-            . $this->option('monthly', 'Monthly, as metered usage on the renewal invoice', $value('billing_mode', 'monthly'))
+            . $this->option('monthly', 'Monthly, invoiced on the 1st for the month before', $value('billing_mode', 'monthly'))
             . $this->option('prepaid', 'Prepaid, charged hourly from the customer\'s credit', $value('billing_mode', 'monthly'))
             . '</select></label></p>'
             . '<p><label>Minimum balance for prepaid, in the customer\'s currency <input name="min_balance" value="'

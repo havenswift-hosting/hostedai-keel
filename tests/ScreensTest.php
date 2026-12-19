@@ -37,6 +37,25 @@ final class ScreensTest extends HostedAiCase
             ->assertSee('/account/addons/hostedai/service/' . $this->serviceId, false);
     }
 
+    public function test_monthly_billing_is_described_as_invoiced_on_the_first(): void
+    {
+        $this->provisioned('monthly');
+
+        $this->asCustomer()->get('/account/services/' . $this->serviceId)
+            ->assertOk()
+            ->assertSee('Monthly, invoiced on the 1st for the month before', false);
+
+        $this->asStaff()->get('/admin/addons/hostedai/page/service/' . $this->serviceId)
+            ->assertOk()
+            ->assertSee('Monthly, invoiced on the 1st for the month before', false)
+            ->assertDontSee('renewal invoice', false);
+
+        $this->asStaff()->get('/admin/addons/hostedai/page/plans/new')
+            ->assertOk()
+            ->assertSee('Monthly, invoiced on the 1st for the month before', false)
+            ->assertDontSee('renewal invoice', false);
+    }
+
     public function test_the_customer_is_told_why_a_balance_suspension_happened(): void
     {
         $this->provisioned('prepaid');

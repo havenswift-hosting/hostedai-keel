@@ -71,16 +71,20 @@ mode from the current hour or month.
 
 On the first run of each month the add-on reads what the team cost last month
 in hosted·ai (compute per instance, the monthly fee, GPU pools and cards,
-shared storage and team-level use) and records the total as metered usage
-against the service, one unit per unit of hosted·ai's currency. Keel bills
-metered usage on the last day of the month it is recorded in, on that day's
-invoice for the customer, so a month's usage is invoiced at the end of the
-following month.
+shared storage and team-level use) and raises an invoice for it straight away,
+through Keel's REST API, one line for each item. Every line names the month
+the usage is for. The usage is not recorded as Keel metered usage, so it is
+never added to Keel's month-end invoice as well, and a month is invoiced once
+however often the run repeats.
 
-Create the metric on **Infrastructure, Metered usage** with the key above and a
-price per unit in each currency you bill in: 1.00 passes the cost through, and
-any other price is your margin or your exchange rate. Overdue invoices are
-chased, suspended and terminated by Keel's own overdue steps on the product.
+Each unit of hosted·ai's currency is priced at the metric's price in the
+customer's currency. Create the metric on **Infrastructure, Metered usage**
+with the key above and a price per unit in each currency you bill in: 1.00
+passes the cost through, and any other price is your margin or your exchange
+rate. When the metric is missing, switched off or has no price in the
+customer's currency, nothing is invoiced, the problem is shown on the service,
+and the month is tried again on the next run. Overdue invoices are chased,
+suspended and terminated by Keel's own overdue steps on the product.
 
 ### Prepaid
 
@@ -88,6 +92,13 @@ Each hour the add-on reads what the team cost in the previous clock hour. If
 the customer's Keel credit covers it, it raises an invoice for the hour and
 pays it from credit. If it does not, nothing is invoiced and the service is
 suspended. It is also suspended when credit falls to the plan's minimum.
+
+Hours are charged in whole cents (pence, and so on), and the fraction left
+over is carried into the next hour, so over time the customer pays what
+hosted·ai charged. An hour that costs less than a cent is
+carried until the hours add up to one. The carried fraction is kept for each
+team and is never more than a cent. When a team is deleted its carried
+fraction is dropped, not charged.
 
 Customers top up with Keel's **Add funds** on their billing page. A service the
 add-on suspended for its balance is brought back once credit is above the
@@ -121,10 +132,10 @@ removed at once is retried on every run.
 
 ## Differences from the WHMCS module
 
-- Monthly usage is recorded as Keel metered usage and invoiced by Keel at the
-  end of the following month, rather than raised as a separate invoice on the
-  first of the month. The
-  suspension and termination days come from the product's overdue steps.
+- The suspension and termination days for an unpaid monthly usage invoice
+  come from the product's overdue steps.
+- A prepaid hour's fraction of a cent is carried into the next hour rather
+  than rounded.
 - Low-balance warnings are Keel's own notices.
 - There is no automatic top-up invoice and no initial wallet credit: Keel's
   REST API cannot raise an Add funds invoice, and credit added through it is
@@ -135,9 +146,11 @@ removed at once is retried on every run.
 
 ## Upgrading
 
-Replace both folders with the new release and keep the add-on switched on.
-Switching the add-on on again creates any table a release adds; existing
-tables and data are kept.
+Replace both folders with the new release, then switch the add-on off and on
+again on **Add-ons**. Switching it on creates any table or column a release
+adds; existing tables and data are kept. Release 1.1.0 adds a column for the
+carried fraction of a cent, and prepaid billing reports an error on each team
+until the add-on has been switched on again.
 
 ## Tests
 

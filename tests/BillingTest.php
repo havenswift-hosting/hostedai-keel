@@ -5,10 +5,15 @@ declare(strict_types=1);
 namespace Tests\HostedAi;
 
 use App\Domain\Addons\AddonHooks;
+use App\Domain\Addons\AddonRegistry;
 use App\Domain\Billing\CreditLedger;
+use App\Domain\Billing\InvoiceGenerator;
+use App\Domain\Billing\InvoiceIssuer;
 use App\Support\Money;
 use Carbon\CarbonImmutable;
+use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Keel\Addons\hostedai\Billing;
 
 require_once __DIR__ . '/HostedAiCase.php';
@@ -46,6 +51,25 @@ final class BillingTest extends HostedAiCase
     private function serviceStatus(): string
     {
         return (string) DB::table('services')->where('id', $this->serviceId)->value('status');
+    }
+
+    /** One instance that cost this much in the hour, in the platform's own answer shape. */
+    private function hourCost(string $cost): void
+    {
+        $this->answer('GET team-billing/group-by-workspace/*', [
+            'currency_code' => 'GBP', 'monthly_cost' => 0,
+            'billing_by_workspace' => ['ws-1' => ['workspace_name' => 'Default workspace', 'instances' => ['i-1' => [
+                'instance_name' => 'Instance_1',
+                'intervals'     => ['h' => ['resources' => ['CPU' => ['cost' => $cost], 'total_cost' => $cost], 'services' => []]],
+            ]]]],
+        ]);
+    }
+
+    /** @return list<int> the subtotal of each invoice raised for the customer, oldest first */
+    private function invoiceSubtotals(): array
+    {
+        return DB::table('invoices')->where('client_id', $this->clientId)->where('status', '!=', 'draft')->orderBy('id')
+            ->pluck('subtotal_minor')->map(static fn ($minor): int => (int) $minor)->all();
     }
 
     public function test_a_prepaid_hour_is_invoiced_and_paid_from_credit(): void
@@ -318,6 +342,67 @@ final class BillingTest extends HostedAiCase
         self::assertStringContainsString('TFlops 1353.1063', (string) DB::table('invoice_items')->where('invoice_id', $invoice->id)->value('description'));
     }
 
+    public function test_the_fraction_of_a_cent_left_over_is_carried_into_the_next_hour(): void
+    {
+        $this->prepaid();
+        $this->credit(5000);
+
+        foreach (['14:07' => '0.01818964', '15:07' => '0.04801369', '16:07' => '0.00735502'] as $at => $cost) {
+            $this->hourCost($cost);
+            $this->runBilling('2026-05-10 ' . $at . ':00');
+        }
+
+        self::assertSame([1, 5, 1], $this->invoiceSubtotals());
+        self::assertSame(5000 - 7, $this->balance());
+        self::assertSame(355835, (int) $this->team()->carry_millionths);
+    }
+
+    public function test_hours_under_a_cent_are_carried_until_they_make_one(): void
+    {
+        $this->prepaid();
+        $this->credit(5000);
+        $this->hourCost('0.004');
+
+        $this->runBilling('2026-05-10 14:07:00');
+        $this->runBilling('2026-05-10 15:07:00');
+        self::assertSame([], $this->invoiceSubtotals());
+        self::assertSame(800000, (int) $this->team()->carry_millionths);
+
+        $this->runBilling('2026-05-10 16:07:00');
+
+        self::assertSame([1], $this->invoiceSubtotals());
+        self::assertSame(200000, (int) $this->team()->carry_millionths);
+    }
+
+    public function test_an_hour_the_credit_cannot_cover_leaves_the_carry_as_it_was(): void
+    {
+        $this->prepaid();
+        $this->credit(5000);
+        $this->hourCost('0.004');
+        $this->runBilling('2026-05-10 14:07:00');
+
+        DB::table('credit_entries')->where('client_id', $this->clientId)->delete();
+        $this->credit(150);
+        $this->hourCost('3.00');
+        $this->runBilling('2026-05-10 15:07:00');
+
+        self::assertSame([], $this->invoiceSubtotals());
+        self::assertSame(400000, (int) $this->team()->carry_millionths);
+    }
+
+    public function test_switching_the_add_on_on_again_adds_the_carry_to_an_existing_teams_table(): void
+    {
+        $this->prepaid();
+        Schema::table('addon_hostedai_teams', static function (Blueprint $table): void {
+            $table->dropColumn('carry_millionths');
+        });
+
+        AddonRegistry::activate($this->tenantId, 'hostedai');
+
+        self::assertTrue(Schema::hasColumn('addon_hostedai_teams', 'carry_millionths'));
+        self::assertSame(0, (int) $this->team()->carry_millionths);
+    }
+
     public function test_an_hour_with_no_usage_raises_no_invoice(): void
     {
         $this->prepaid();
@@ -329,7 +414,7 @@ final class BillingTest extends HostedAiCase
         self::assertSame('2026-05-10 13', $this->team()->last_billed_hour);
     }
 
-    public function test_last_month_is_recorded_as_metered_usage_once(): void
+    public function test_last_month_is_invoiced_on_the_first_once(): void
     {
         $this->provisioned('monthly');
         $this->bill(10.00, 2.50, 4.00, 1.25, 'GBP', 5.00);
@@ -337,25 +422,70 @@ final class BillingTest extends HostedAiCase
         $this->runBilling('2026-06-01 00:05:00');
         $this->runBilling('2026-06-01 00:10:00');
 
-        $records = DB::table('usage_records')->where('service_id', $this->serviceId)->get();
-        self::assertCount(1, $records);
-        self::assertEqualsWithDelta(22.75, (float) $records[0]->quantity, 0.0001);
-        self::assertSame('2026-05-01', substr((string) $records[0]->period_start, 0, 10));
-        self::assertSame('2026-05-31', substr((string) $records[0]->period_end, 0, 10));
-        self::assertSame('hostedai-' . self::TEAM . '-2026-05', $records[0]->source_reference);
-        self::assertSame('2026-05', $this->team()->last_billed_month);
+        $invoices = DB::table('invoices')->where('client_id', $this->clientId)->get();
+        self::assertCount(1, $invoices);
+        self::assertNotSame('draft', $invoices[0]->status);
+        self::assertSame(2275, (int) $invoices[0]->subtotal_minor);
 
+        $lines = DB::table('invoice_items')->where('invoice_id', $invoices[0]->id)->pluck('description')->all();
+        self::assertCount(5, $lines);
+
+        foreach ($lines as $line) {
+            self::assertStringContainsString('May 2026', (string) $line);
+        }
+
+        self::assertSame(0, DB::table('usage_records')->count());
+        self::assertSame('2026-05', $this->team()->last_billed_month);
+        self::assertNull($this->team()->last_error);
         self::assertCount(1, $this->sentToHai('GET', 'team-billing/group-by-workspace/' . self::TEAM . '/2026-05-01T00:00/2026-05-31T23:59/monthly'));
-        self::assertSame(0, DB::table('invoices')->where('client_id', $this->clientId)->count());
     }
 
-    public function test_a_month_with_no_cost_records_nothing(): void
+    public function test_monthly_usage_is_not_added_to_the_month_end_invoice(): void
+    {
+        $this->provisioned('monthly');
+        $this->bill(10.00, 0, 0, 0);
+
+        $this->runBilling('2026-06-01 00:05:00');
+        self::assertSame(1, DB::table('invoices')->where('client_id', $this->clientId)->count());
+        $items = DB::table('invoice_items')->count();
+
+        (new InvoiceGenerator(app(InvoiceIssuer::class)))->run($this->tenantId, CarbonImmutable::parse('2026-06-30'));
+
+        self::assertSame($items, DB::table('invoice_items')->count());
+        self::assertSame(1, DB::table('invoices')->where('client_id', $this->clientId)->count());
+    }
+
+    public function test_monthly_usage_is_priced_at_the_metrics_price_in_the_customers_currency(): void
+    {
+        $this->provisioned('monthly');
+        DB::table('usage_metrics')->where('key', 'hostedai')->update(['unit_price_minor' => 80]);
+        $this->bill(10.00, 2.50, 4.00, 1.25, 'USD', 5.00);
+
+        $this->runBilling('2026-06-01 00:05:00');
+
+        self::assertSame([1820], $this->invoiceSubtotals());
+    }
+
+    public function test_a_metric_with_no_price_in_the_customers_currency_is_reported_and_tried_again(): void
+    {
+        $this->provisioned('monthly');
+        DB::table('usage_metrics')->where('key', 'hostedai')->update(['currency' => 'EUR']);
+        $this->bill(3.00, 0, 0, 0);
+
+        $this->runBilling('2026-06-01 00:05:00');
+
+        self::assertSame(0, DB::table('invoices')->count());
+        self::assertNull($this->team()->last_billed_month);
+        self::assertStringContainsString('GBP', (string) $this->team()->last_error);
+    }
+
+    public function test_a_month_with_no_cost_raises_no_invoice(): void
     {
         $this->provisioned('monthly');
 
         $this->runBilling('2026-06-01 00:05:00');
 
-        self::assertSame(0, DB::table('usage_records')->count());
+        self::assertSame(0, DB::table('invoices')->count());
         self::assertSame('2026-05', $this->team()->last_billed_month);
     }
 
@@ -366,7 +496,7 @@ final class BillingTest extends HostedAiCase
 
         $this->runBilling('2026-06-01 00:05:00');
 
-        self::assertSame(0, DB::table('usage_records')->count());
+        self::assertSame(0, DB::table('invoices')->count());
         self::assertCount(0, $this->sentToHai('GET', 'team-billing/group-by-workspace/' . self::TEAM . '/2026-05-01T00:00/2026-05-31T23:59/monthly'));
     }
 
@@ -377,13 +507,13 @@ final class BillingTest extends HostedAiCase
 
         $this->runBilling('2026-06-01 00:05:00');
 
-        self::assertSame(0, DB::table('usage_records')->count());
+        self::assertSame(0, DB::table('invoices')->count());
         self::assertNull($this->team()->last_billed_month);
 
         $this->bill(3.00, 0, 0, 0);
         $this->runBilling('2026-06-01 00:10:00');
 
-        self::assertSame(1, DB::table('usage_records')->count());
+        self::assertSame([300], $this->invoiceSubtotals());
     }
 
     public function test_an_unknown_usage_metric_is_reported_and_tried_again(): void
@@ -394,7 +524,7 @@ final class BillingTest extends HostedAiCase
 
         $this->runBilling('2026-06-01 00:05:00');
 
-        self::assertSame(0, DB::table('usage_records')->count());
+        self::assertSame(0, DB::table('invoices')->count());
         self::assertNull($this->team()->last_billed_month);
         self::assertNotNull($this->team()->last_error);
     }

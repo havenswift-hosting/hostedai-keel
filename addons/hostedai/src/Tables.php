@@ -59,6 +59,12 @@ final class Tables
             });
         }
 
+        if (! Schema::hasColumn(self::TEAMS, 'carry_millionths')) {
+            Schema::table(self::TEAMS, static function (Blueprint $table): void {
+                $table->bigInteger('carry_millionths')->default(0);
+            });
+        }
+
         if (! Schema::hasTable(self::CLEANUP)) {
             Schema::create(self::CLEANUP, static function (Blueprint $table): void {
                 $table->id();
