@@ -65,6 +65,12 @@ final class Tables
             });
         }
 
+        if (! Schema::hasColumn(self::TEAMS, 'billed_until')) {
+            Schema::table(self::TEAMS, static function (Blueprint $table): void {
+                $table->timestamp('billed_until')->nullable();
+            });
+        }
+
         if (! Schema::hasTable(self::CLEANUP)) {
             Schema::create(self::CLEANUP, static function (Blueprint $table): void {
                 $table->id();

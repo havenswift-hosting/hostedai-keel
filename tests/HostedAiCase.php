@@ -44,6 +44,9 @@ abstract class HostedAiCase extends TestCase
     /** Answers for hosted·ai requests, keyed by "METHOD path" with the query left off. */
     protected array $hai = [];
 
+    /** Answers that replace Keel's own for its REST API, keyed by "METHOD path" with the query left off. */
+    protected array $keelAnswers = [];
+
     protected function setUp(): void
     {
         parent::setUp();
@@ -254,6 +257,11 @@ abstract class HostedAiCase extends TestCase
             },
             'keel.example.test/*' => function (Request $request) {
                 $path     = substr($request->url(), strlen('https://keel.example.test'));
+
+                if (isset($this->keelAnswers[$request->method() . ' ' . strtok($path, '?')])) {
+                    return Http::response(...$this->keelAnswers[$request->method() . ' ' . strtok($path, '?')]);
+                }
+
                 $response = $this->call($request->method(), $path, [], [], [], [
                     'HTTP_X_KEEL_KEY' => $request->header('X-Keel-Key')[0] ?? '',
                     'HTTP_ACCEPT'     => 'application/json',

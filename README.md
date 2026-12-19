@@ -114,6 +114,18 @@ their own on their billing page.
 hosted·ai must bill in the customer's currency. When it does not, the add-on
 charges nothing and shows the problem on the service.
 
+### At termination
+
+When a service is terminated, for any reason, the add-on bills the usage not
+yet billed, up to the minute of termination, before the hosted·ai team is
+deleted. A monthly team gets an invoice for the month so far, and for last
+month when it has not been invoiced yet, each line naming its period. A
+prepaid team is charged for the hour so far, and for the hour before when it
+has not been charged yet, from credit, or by an unpaid invoice when credit
+does not cover it. When hosted·ai's billing cannot be read or Keel does not
+raise the invoice, the team is not deleted, the error is shown on the service,
+and the termination is tried again.
+
 ## What runs when
 
 The add-on's work runs in Keel's five-minute add-on schedule: hourly prepaid
@@ -136,6 +148,8 @@ removed at once is retried on every run.
   come from the product's overdue steps.
 - A prepaid hour's fraction of a cent is carried into the next hour rather
   than rounded.
+- Usage up to termination is billed when the service is terminated. The WHMCS
+  module does not bill it.
 - Low-balance warnings are Keel's own notices.
 - There is no automatic top-up invoice and no initial wallet credit: Keel's
   REST API cannot raise an Add funds invoice, and credit added through it is
@@ -150,7 +164,9 @@ Replace both folders with the new release, then switch the add-on off and on
 again on **Add-ons**. Switching it on creates any table or column a release
 adds; existing tables and data are kept. Release 1.1.0 adds a column for the
 carried fraction of a cent, and prepaid billing reports an error on each team
-until the add-on has been switched on again.
+until the add-on has been switched on again. Release 1.1.1 adds a column for
+billing at termination, and terminations report an error until the add-on has
+been switched on again.
 
 ## Tests
 

@@ -10,6 +10,7 @@ use App\Domain\Provisioning\ProvisionRunner;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use RuntimeException;
 use Throwable;
 
 final class Billing
@@ -76,8 +77,7 @@ final class Billing
         $hourKey      = $hour->format('Y-m-d H');
 
         if ($service['status'] === 'active' && ($team->last_billed_hour === null || $team->last_billed_hour < $hourKey)) {
-            $module = $this->module((int) $team->server_id);
-            $costs  = $module?->costs((string) $team->team_id, $hour->format('Y-m-d\TH:i'), $hour->addSeconds(3540)->format('Y-m-d\TH:i'), 'hourly', $hour->format('Y-m-d H:00') . ' UTC');
+            $costs = $this->usage($team, $hour, $hour->addSeconds(3540), 'hourly', $hour->format('Y-m-d H:00') . ' UTC');
 
             if ($costs === null) {
                 $this->note($team, 'hosted·ai billing could not be read for ' . $hourKey . ' UTC.');
@@ -143,7 +143,7 @@ final class Billing
             return;
         }
 
-        $costs = $this->module((int) $team->server_id)?->costs((string) $team->team_id, $month->format('Y-m-01\T00:00'), $month->endOfMonth()->format('Y-m-d\T23:59'), 'monthly', $month->format('F Y'));
+        $costs = $this->usage($team, $month, $month->endOfMonth()->startOfMinute(), 'monthly', $month->format('F Y'));
 
         if ($costs === null) {
             $this->note($team, 'hosted·ai billing could not be read for ' . $key . '.');
@@ -174,6 +174,142 @@ final class Billing
         } catch (Throwable $e) {
             $this->note($team, 'The hosted·ai usage invoice for ' . $month->format('F Y') . ' was not raised: ' . $e->getMessage());
         }
+    }
+
+    /** Bills the team's usage not yet billed, up to this minute, before the team is deleted; throws when it cannot be billed. */
+    public function terminate(int $serviceId, CarbonImmutable $at): void
+    {
+        $team = DB::table(Tables::TEAMS)->where('tenant_id', $this->context->tenantId)->where('service_id', $serviceId)->first();
+
+        if ($team === null || $team->terminated_at !== null || ! $this->keel->configured()) {
+            return;
+        }
+
+        $end   = $at->utc()->startOfMinute();
+        $notes = 'hosted·ai usage for service ' . $team->service_id . ' up to its termination at ' . $end->format('j F Y H:i') . ' UTC';
+
+        $team->billing_mode === 'prepaid' ? $this->finalHours($team, $end, $notes) : $this->finalMonth($team, $end, $notes);
+    }
+
+    private function finalMonth(object $team, CarbonImmutable $end, string $notes): void
+    {
+        $month   = $end->startOfMonth();
+        $last    = $month->subMonth();
+        $windows = [];
+
+        if (($team->last_billed_month === null || $team->last_billed_month < $last->format('Y-m')) && CarbonImmutable::parse((string) $team->created_at, 'UTC')->lt($month)) {
+            $windows[] = [$last, $month->subMinute(), $last->format('F Y')];
+        }
+
+        $windows[] = [$month, $end, self::period($month, $end)];
+        $lines     = $this->finalUsage($team, $windows, 'monthly', null);
+
+        if (array_sum(array_column($lines, 'amount')) > 0) {
+            $price = $this->unitPrice($team, $this->keel->currency((int) $team->client_id));
+
+            if ($price === null) {
+                throw new RuntimeException((string) $team->last_error);
+            }
+
+            $lines = self::lines($lines, $price);
+        } else {
+            $lines = [];
+        }
+
+        $this->raise($team, [
+            'last_billed_month' => max((string) $team->last_billed_month, $last->format('Y-m')),
+            'billed_until'      => $end->addMinute()->format('Y-m-d H:i:s'),
+        ], $lines, $notes, false);
+    }
+
+    private function finalHours(object $team, CarbonImmutable $end, string $notes): void
+    {
+        $hour    = $end->startOfHour();
+        $last    = $hour->subHour();
+        $windows = [];
+
+        if (($team->last_billed_hour === null || $team->last_billed_hour < $last->format('Y-m-d H')) && CarbonImmutable::parse((string) $team->created_at, 'UTC')->lt($hour)) {
+            $windows[] = [$last, $last->addSeconds(3540), $last->format('Y-m-d H:00') . ' UTC'];
+        }
+
+        $windows[]  = [$hour, $end, self::period($hour, $end)];
+        $currency   = $this->keel->currency((int) $team->client_id);
+        [$lines]    = self::carried($this->finalUsage($team, $windows, 'hourly', $currency), (int) $team->carry_millionths);
+        $total      = array_sum(array_column($lines, 'unit_price_minor'));
+        $fromCredit = $total > 0 && $this->keel->spendable((int) $team->client_id, $currency) >= $total;
+
+        $this->raise($team, [
+            'last_billed_hour' => max((string) $team->last_billed_hour, $last->format('Y-m-d H')),
+            'billed_until'     => $end->addMinute()->format('Y-m-d H:i:s'),
+            'carry_millionths' => 0,
+        ], $lines, $notes, $fromCredit);
+    }
+
+    /** The cost lines of each window, throwing when one cannot be read or is billed in a currency other than $currency. */
+    private function finalUsage(object $team, array $windows, string $interval, ?string $currency): array
+    {
+        $lines = [];
+
+        foreach ($windows as [$from, $to, $label]) {
+            $costs = $this->usage($team, $from, $to, $interval, $label);
+
+            if ($costs === null) {
+                throw new RuntimeException('hosted·ai billing could not be read for ' . $label . '.');
+            }
+
+            if ($currency !== null && $costs['currency'] !== '' && $currency !== '' && $costs['currency'] !== $currency) {
+                throw new RuntimeException('hosted·ai bills in ' . $costs['currency'] . ' and the customer is billed in ' . $currency . '; nothing was charged.');
+            }
+
+            $lines = array_merge($lines, $costs['lines']);
+        }
+
+        return $lines;
+    }
+
+    /** Marks the period billed, then raises its invoice; a refused invoice puts the marks back and throws. */
+    private function raise(object $team, array $marks, array $lines, string $notes, bool $fromCredit): void
+    {
+        $before = array_intersect_key((array) $team, $marks);
+        $this->update($team, $marks + ['last_error' => null]);
+
+        if ($lines === []) {
+            return;
+        }
+
+        try {
+            $invoice = $this->keel->invoice((int) $team->client_id, $lines, $notes);
+        } catch (Throwable $e) {
+            $this->update($team, $before);
+
+            throw $e;
+        }
+
+        if ($fromCredit) {
+            $this->keel->applyCredit($invoice);
+        }
+    }
+
+    /** What the team cost from $start, or from where a termination already billed to, until the end minute; null when hosted·ai cannot be read. */
+    private function usage(object $team, CarbonImmutable $start, CarbonImmutable $end, string $interval, string $label): ?array
+    {
+        $until = ($team->billed_until ?? null) !== null ? CarbonImmutable::parse((string) $team->billed_until, 'UTC') : null;
+
+        if ($until !== null && $until->gt($start)) {
+            $start = $until;
+            $label = self::period($start, $end);
+        }
+
+        if ($start->gt($end)) {
+            return ['currency' => '', 'lines' => []];
+        }
+
+        return $this->module((int) $team->server_id)?->costs((string) $team->team_id, $start->format('Y-m-d\TH:i'), $end->format('Y-m-d\TH:i'), $interval, $label);
+    }
+
+    private static function period(CarbonImmutable $from, CarbonImmutable $to): string
+    {
+        return $from->format('j F Y H:i') . ' to ' . $to->format('j F Y H:i') . ' UTC';
     }
 
     /** The metric's price in minor units for one unit of hosted·ai cost in this currency, or null with the reason noted. */

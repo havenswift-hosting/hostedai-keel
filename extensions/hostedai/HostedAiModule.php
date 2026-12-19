@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Keel\Extensions\hostedai;
 
+use App\Domain\Addons\AddonRegistry;
 use App\Domain\Provisioning\ListsItsPlans;
 use App\Domain\Provisioning\ProvisioningModule;
 use App\Domain\Provisioning\ProvisionRequest;
@@ -12,6 +13,7 @@ use App\Domain\Provisioning\Server;
 use App\Domain\Provisioning\SignsInToThePanel;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\DB;
+use Throwable;
 
 final class HostedAiModule implements ProvisioningModule, ListsItsPlans, SignsInToThePanel
 {
@@ -147,6 +149,12 @@ final class HostedAiModule implements ProvisioningModule, ListsItsPlans, SignsIn
     public function terminate(ProvisionRequest $request): ProvisionResult
     {
         return $this->onTeam($request, function (HostedAiApi $api, string $teamId) use ($request): ProvisionResult {
+            $unbilled = $this->billUsage($api, $teamId, $request->serviceId);
+
+            if ($unbilled !== null) {
+                return $unbilled;
+            }
+
             $answer = $api->send('DELETE', 'team/' . rawurlencode($teamId));
 
             if (HostedAiApi::ok($answer) || $answer['status'] === 404) {
@@ -566,6 +574,28 @@ final class HostedAiModule implements ProvisioningModule, ListsItsPlans, SignsIn
             ->whereRaw('LOWER(client_users.email) = ?', [strtolower($email)])
             ->whereNotNull('client_users.email_verified_at')
             ->exists();
+    }
+
+    /** Bills the team's usage up to now through the billing add-on; a retryable failure when it was not billed and the team still exists. */
+    private function billUsage(HostedAiApi $api, string $teamId, int $serviceId): ?ProvisionResult
+    {
+        $addon = AddonRegistry::activeByKey($this->server->tenantId, 'hostedai');
+
+        if ($addon === null || ! method_exists($addon['addon'], 'billTermination')) {
+            return null;
+        }
+
+        try {
+            $addon['addon']->billTermination($serviceId, $addon['context']);
+
+            return null;
+        } catch (Throwable $e) {
+            if ($api->get('team/' . rawurlencode($teamId))['status'] === 404) {
+                return null;
+            }
+
+            return ProvisionResult::unreachable('The hosted·ai usage up to termination was not billed, so the team was not deleted: ' . $e->getMessage());
+        }
     }
 
     private function removeRefusedTeam(HostedAiApi $api, string $teamId, int $serviceId): void

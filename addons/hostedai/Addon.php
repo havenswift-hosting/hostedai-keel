@@ -36,7 +36,7 @@ final class Addon implements KeelAddon, ListensToKeel, RunsOften, FillsSlots, Na
 
     public function version(): string
     {
-        return '1.1.0';
+        return '1.1.1';
     }
 
     public function author(): string
@@ -101,6 +101,12 @@ final class Addon implements KeelAddon, ListensToKeel, RunsOften, FillsSlots, Na
     public function often(AddonContext $context): void
     {
         (new Billing($context))->run(CarbonImmutable::now('UTC'), microtime(true) + 50);
+    }
+
+    /** Bills a service's usage not yet billed, up to now, before its team is deleted; throws when it cannot be billed. */
+    public function billTermination(int $serviceId, AddonContext $context): void
+    {
+        (new Billing($context))->terminate($serviceId, CarbonImmutable::now('UTC'));
     }
 
     public function slots(): array

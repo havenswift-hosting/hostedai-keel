@@ -58,8 +58,12 @@ final class KeelApi
     /** Issues an invoice and spends the customer's credit on it; returns the invoice as the API shows it. */
     public function invoiceFromCredit(int $clientId, array $lines, string $notes): array
     {
-        $invoice = $this->invoice($clientId, $lines, $notes);
+        return $this->applyCredit($this->invoice($clientId, $lines, $notes));
+    }
 
+    /** Spends the customer's credit on what is owed on an issued invoice; returns the invoice as the API shows it. */
+    public function applyCredit(array $invoice): array
+    {
         if ((int) ($invoice['outstanding']['minor'] ?? 0) > 0) {
             $applied = $this->call('POST', 'invoices/' . (int) $invoice['id'] . '/apply-credit', [], [422]);
             $invoice = (array) ($applied['invoice'] ?? $invoice);
