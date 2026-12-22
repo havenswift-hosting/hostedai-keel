@@ -1,6 +1,6 @@
 # hosted·ai for Keel
 
-Sell GPU cloud teams on a [hosted·ai](https://hosted.ai) platform from Keel. A
+Sell GPU cloud teams on a [hosted·ai](https://hosted.ai) platform from [Keel](https://keellayer.com). A
 Keel port of the hosted·ai WHMCS module
 ([hosted-ai/hostedai-whmcs](https://github.com/hosted-ai/hostedai-whmcs),
 release 3.0.1), under the same MIT licence.
